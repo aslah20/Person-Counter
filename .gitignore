@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.mp4
+*.pt
+.streamlit/secrets.toml
+
+.DS_Store
