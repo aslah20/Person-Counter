@@ -1,6 +1,5 @@
 streamlit>=1.40,<2
 ultralytics>=8.3,<9
 lap>=0.5.12
-opencv-python>=4.11,<4.12
 opencv-python-headless>=4.11,<4.12
 numpy>=1.26,<2
