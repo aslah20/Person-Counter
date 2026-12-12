@@ -69,6 +69,16 @@ with setup_col:
     entry_from = st.selectbox("Entry direction", ["Positive side → Negative side", "Negative side → Positive side"],
                               help="Positive/negative are set by the order of Point A and Point B.")
     st.caption("Move the sliders so the line crosses the entrance or exit. Footpoints (box bottom centers) are tracked.")
+    inference_stride = st.selectbox(
+        "Inference sampling",
+        [1, 2, 3],
+        index=1,
+        format_func=lambda n: {
+            1: "Every frame · most detail, highest CPU",
+            2: "Every 2nd frame · balanced (recommended)",
+            3: "Every 3rd frame · lowest CPU, may miss fast crossings",
+        }[n],
+    )
 
 if (x1, y1) == (x2, y2):
     st.error("Choose two different points for the counting line.")
@@ -100,7 +110,12 @@ except Exception as exc:
     os.unlink(input_path)
     st.error(f"Could not load the YOLO model ({model_name}). Check model download access and dependencies. Details: {exc}")
     st.stop()
-counter = BidirectionalCounter(line_a, line_b, entry_from=direction)
+counter = BidirectionalCounter(
+    line_a,
+    line_b,
+    entry_from=direction,
+    max_missed=max(1, round(1.5 * fps / inference_stride)),
+)
 progress = st.progress(0, text="Loading video…")
 status = st.empty()
 counts = st.empty()
@@ -109,7 +124,8 @@ started = time.perf_counter()
 cap = cv2.VideoCapture(input_path)
 writer_path = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
 fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-writer = cv2.VideoWriter(writer_path, fourcc, fps, (width, height))
+output_fps = max(1.0, fps / inference_stride)
+writer = cv2.VideoWriter(writer_path, fourcc, output_fps, (width, height))
 if not writer.isOpened():
     cap.release()
     os.unlink(input_path)
@@ -117,12 +133,18 @@ if not writer.isOpened():
     st.stop()
 
 frame_number = 0
+processed_frames = 0
+progress_interval = max(1, round(fps / inference_stride))
 inference_error = None
 try:
     while True:
         ok, frame = cap.read()
         if not ok:
             break
+        current_frame = frame_number
+        frame_number += 1
+        if current_frame % inference_stride:
+            continue
         result = model.track(frame, persist=True, tracker="bytetrack.yaml", classes=[0],
                              conf=0.25, verbose=False)[0]
         observations = []
@@ -133,7 +155,7 @@ try:
                 x1b, y1b, x2b, y2b = box
                 observations.append((track_id, ((x1b + x2b) / 2, y2b)))
         for event in counter.update(observations):
-            event["time_sec"] = frame_number / fps
+            event["time_sec"] = current_frame / fps
             events.append(event)
 
         annotated = frame.copy()
@@ -147,13 +169,13 @@ try:
         cv2.rectangle(annotated, (10, 10), (300, 78), (15, 20, 30), -1)
         cv2.putText(annotated, f"IN {counter.in_count}   OUT {counter.out_count}", (20, 38),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
-        cv2.putText(annotated, f"{frame_number / fps:.1f}s", (20, 64),
+        cv2.putText(annotated, f"{current_frame / fps:.1f}s", (20, 64),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (220, 220, 220), 1)
         writer.write(annotated)
-        frame_number += 1
-        if frame_number % max(1, int(fps)) == 0 or frame_number == 1:
+        processed_frames += 1
+        if processed_frames % progress_interval == 0 or processed_frames == 1:
             progress.progress(min(frame_number / frame_count, 1.0),
-                              text=f"Processing frame {frame_number}/{frame_count}")
+                              text=f"Inference frame {frame_number}/{frame_count} · sampling every {inference_stride}")
             status.caption(f"Elapsed: {time.perf_counter() - started:.1f}s")
             counts.metric("IN / OUT", f"{counter.in_count} / {counter.out_count}")
 except Exception as exc:
@@ -173,7 +195,11 @@ if inference_error is not None:
 
 elapsed = time.perf_counter() - started
 progress.progress(1.0, text="Processing complete")
-st.success(f"Processed {frame_number} frames in {elapsed:.1f} seconds on {('CUDA GPU' if __import__('torch').cuda.is_available() else 'CPU')}")
+st.success(
+    f"Ran inference on {processed_frames}/{frame_number} frames in {elapsed:.1f} seconds "
+    f"on {('CUDA GPU' if __import__('torch').cuda.is_available() else 'CPU')}. "
+    f"Annotated playback: {output_fps:.1f} FPS."
+)
 st.subheader("Annotated video")
 st.video(writer_path)
 with open(writer_path, "rb") as f:
